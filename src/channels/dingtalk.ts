@@ -16,7 +16,9 @@
  */
 import { Context } from '@deepseek-ai/cordis'
 import { existsSync, readFileSync, statSync } from 'node:fs'
-import { basename, extname } from 'node:path'
+import { mkdir, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { basename, extname, join } from 'node:path'
 import type { ChannelStatus, ImChannelAdapter, ImInboundMessage, ImImage, DingtalkChannelConfig } from '../gateway/types'
 import { DingtalkConnection } from './dingtalk-connection'
 import {
@@ -247,6 +249,7 @@ class DingtalkAdapter implements ImChannelAdapter {
 
     const content = resolveDingtalkContent(data)
     const downloadCodes: string[] = []
+    let mediaName = ''
     let text = ''
 
     if (msgtype === 'text') {
@@ -274,8 +277,10 @@ class DingtalkAdapter implements ImChannelAdapter {
       text = content?.recognition || '[语音消息]'
     } else if (msgtype === 'file') {
       const fileName = content?.fileName || '文件'
+      text = `[文件: ${fileName}]`
+      mediaName = fileName
       const code = content?.downloadCode ?? ''
-      text = code ? `[文件: ${fileName}]` : `[文件: ${fileName}]`
+      if (code) downloadCodes.push(code)
     }
     if (!text && downloadCodes.length === 0) return
 
@@ -285,6 +290,22 @@ class DingtalkAdapter implements ImChannelAdapter {
     // command in a group chat silently falls through to the LLM. Sender
     // attribution for group chats is preserved separately via `senderNick`.
     text = stripLeadingMention(text)
+
+    // Inbound media: save picture/file attachments locally and append the paths
+    // so the agent can open them with ordinary file tools (read_image, unzip…).
+    // Wiring real ImageBlock attachments needs `@deepseek-ai/dsh-attachment`
+    // (tracked seam); until then a local path is the only usable representation.
+    if (downloadCodes.length) {
+      const saved: string[] = []
+      for (let i = 0; i < downloadCodes.length && i < 4; i++) {
+        try {
+          saved.push(await this.saveInboundMedia(downloadCodes[i], `${msgId || Date.now()}-${i}`, i === 0 ? mediaName : ''))
+        } catch (err) {
+          this.ctx.logger.warn(`[im-channel-dingtalk] media download failed: ${err}`)
+        }
+      }
+      if (saved.length) text = `${text}\n${saved.map((p) => `[附件] ${p}`).join('\n')}`
+    }
 
     // Multimodal seam: `downloadCodes` identifies picture/richText attachments.
     // Turning them into real ImageBlock attachments needs the
@@ -305,6 +326,75 @@ class DingtalkAdapter implements ImChannelAdapter {
   }
 
   // ── outbound ──
+
+  /** 30MB guard: DingTalk attachments above this are skipped instead of buffered. */
+  private static readonly MAX_INBOUND_MEDIA_BYTES = 3e7
+
+  private mediaToken = ''
+  private mediaTokenExp = 0
+
+  private async dingAccessToken(): Promise<string> {
+    const now = Date.now()
+    if (this.mediaToken && this.mediaTokenExp > now + 6e4) return this.mediaToken
+    const res = await fetch('https://api.dingtalk.com/v1.0/oauth2/accessToken', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ appKey: this.config.clientId, appSecret: this.config.clientSecret }),
+    })
+    const data: any = await res.json()
+    if (!data?.accessToken) throw new Error(`accessToken missing: ${JSON.stringify(data).slice(0, 200)}`)
+    this.mediaToken = String(data.accessToken)
+    this.mediaTokenExp = now + (Number(data.expireIn) || 7200) * 1e3
+    return this.mediaToken
+  }
+
+  /**
+   * Download one inbound attachment to the OS temp dir and return its path.
+   *
+   * `downloadCode` comes from the bot message payload and is exchanged for a
+   * short-lived URL with `POST /v1.0/robot/messageFiles/download`.
+   */
+  private async saveInboundMedia(downloadCode: string, baseName: string, originalName?: string): Promise<string> {
+    const token = await this.dingAccessToken()
+    const res = await fetch('https://api.dingtalk.com/v1.0/robot/messageFiles/download', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-acs-dingtalk-access-token': token },
+      body: JSON.stringify({ downloadCode, robotCode: this.config.clientId }),
+    })
+    const data: any = await res.json()
+    if (!data?.downloadUrl) throw new Error(`downloadUrl missing: ${JSON.stringify(data).slice(0, 200)}`)
+    const bin = await fetch(data.downloadUrl)
+    if (!bin.ok) throw new Error(`fetch media failed: HTTP ${bin.status}`)
+    const declared = Number(bin.headers.get('content-length') || 0)
+    if (declared > DingtalkAdapter.MAX_INBOUND_MEDIA_BYTES) throw new Error(`media too large: ${declared} bytes`)
+    const buf = Buffer.from(await bin.arrayBuffer())
+    if (buf.length > DingtalkAdapter.MAX_INBOUND_MEDIA_BYTES) throw new Error(`media too large: ${buf.length} bytes`)
+
+    const sig = buf.subarray(0, 12)
+    const rawName = String(originalName || '').trim()
+    const dot = rawName.lastIndexOf('.')
+    const rawExt = dot > 0 ? rawName.slice(dot).toLowerCase() : ''
+    const KNOWN_EXT =
+      /^\.(pdf|png|jpe?g|gif|webp|bmp|heic|txt|md|csv|json|xml|zip|rar|7z|tar|gz|docx?|xlsx?|pptx?|mp4|mov|m4v|mp3|wav|amr|m4a)$/
+    const knownExt = KNOWN_EXT.test(rawExt) ? (rawExt === '.jpeg' ? '.jpg' : rawExt) : ''
+    let sniffed = ''
+    if (sig[0] === 137 && sig[1] === 80) sniffed = '.png'
+    else if (sig[0] === 255 && sig[1] === 216) sniffed = '.jpg'
+    else if (sig.subarray(0, 4).toString() === 'GIF8') sniffed = '.gif'
+    else if (sig.subarray(0, 4).toString() === 'RIFF' && buf.subarray(8, 12).toString() === 'WEBP') sniffed = '.webp'
+    else if (sig.subarray(0, 4).toString() === '%PDF') sniffed = '.pdf'
+    else if (sig[0] === 80 && sig[1] === 75) {
+      sniffed = /^\.(docx?|xlsx?|pptx?|zip)$/.test(knownExt) ? knownExt : '.zip'
+    }
+    const ext = knownExt || sniffed || '.bin'
+    const stem = dot > 0 ? rawName.slice(0, dot) : String(rawName || baseName || 'media')
+    const safe = stem.replace(/[^\w.\-\u4e00-\u9fa5]+/g, '_').slice(0, 60) || 'media'
+    const dir = join(tmpdir(), 'dsh-ding-media')
+    await mkdir(dir, { recursive: true })
+    const file = join(dir, `${safe}-${Date.now()}${ext}`)
+    await writeFile(file, buf)
+    return file
+  }
 
   async sendText(conversationId: string, text: string): Promise<void> {
     const info = this.peerInfo.get(conversationId) ?? { isGroup: true, userId: '' }
